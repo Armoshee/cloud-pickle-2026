@@ -1,0 +1,13 @@
+{
+  "rewrites": [
+    {
+      "source": "/approve/:token",
+      "destination": "/approval.html?token=:token"
+    },
+    {
+      "source": "/api/:path*",
+      "destination": "/api/index?route=/api/:path*"
+    }
+  ]
+}
+

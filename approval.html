@@ -35,7 +35,7 @@
 (() => {
   const status = document.getElementById("status");
   const button = document.getElementById("approve");
-  const token = location.pathname.split("/").filter(Boolean).pop() || "";
+  const token = new URLSearchParams(location.search).get("token") || location.pathname.split("/").filter(Boolean).pop() || "";
   const money = amount => "₹" + new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(Number(amount) || 0);
   async function loadOrder() {
     const response = await fetch("/api/order-approval/" + encodeURIComponent(token), { cache: "no-store" });
@@ -84,3 +84,4 @@
 </script>
 </body>
 </html>
+

@@ -6,7 +6,9 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 
 const ROOT = __dirname;
-const ORDERS_FILE = path.join(ROOT, "orders.json");
+const ORDERS_FILE = process.env.ORDERS_FILE || path.join(ROOT, "orders.json");
+const VERCEL_BLOB_ORDERS_PREFIX = "hcf-orders/";
+let blobOrderVersions = new Map();
 
 function loadLocalEnv() {
     const envPath = path.join(ROOT, ".env");
@@ -279,6 +281,38 @@ async function notifyCustomerApproved(order) {
 }
 
 async function readOrders() {
+    if (process.env.VERCEL === "1") {
+        try {
+            const { list, get } = await import("@vercel/blob");
+            const blobs = [];
+            let cursor;
+            do {
+                const page = await list({ prefix: VERCEL_BLOB_ORDERS_PREFIX, limit: 1000, cursor });
+                blobs.push(...page.blobs);
+                cursor = page.cursor;
+            } while (cursor);
+            const orders = [];
+            const versions = new Map();
+            const loadedOrders = await Promise.all(blobs.map(async item => {
+                const result = await get(item.pathname, { access: "private", useCache: false });
+                if (!result || result.statusCode !== 200) return null;
+                const chunks = [];
+                for await (const chunk of result.stream) chunks.push(Buffer.from(chunk));
+                const order = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                if (!order || typeof order.id !== "string") return null;
+                return { item, order, etag: result.blob.etag };
+            }));
+            for (const loaded of loadedOrders.filter(Boolean)) {
+                orders.push(loaded.order);
+                versions.set(loaded.order.id, { pathname: loaded.item.pathname, etag: loaded.etag, snapshot: JSON.stringify(loaded.order) });
+            }
+            blobOrderVersions = versions;
+            return orders.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+        } catch (error) {
+            console.error("Vercel Blob order read failed:", error.message);
+            throw new Error("Order storage could not be read.");
+        }
+    }
     try {
         const value = JSON.parse(await fs.promises.readFile(ORDERS_FILE, "utf8"));
         return Array.isArray(value) ? value : [];
@@ -289,6 +323,29 @@ async function readOrders() {
 }
 
 async function writeOrders(orders) {
+    if (process.env.VERCEL === "1") {
+        try {
+            const { put } = await import("@vercel/blob");
+            const nextVersions = new Map(blobOrderVersions);
+            for (const order of orders) {
+                const json = JSON.stringify(order, null, 2);
+                const previous = blobOrderVersions.get(order.id);
+                if (previous && previous.snapshot === JSON.stringify(order)) continue;
+                const pathname = previous?.pathname || `${VERCEL_BLOB_ORDERS_PREFIX}${encodeURIComponent(order.id)}.json`;
+                const saved = await put(pathname, json, {
+                    access: "private",
+                    contentType: "application/json",
+                    ...(previous ? { allowOverwrite: true, ifMatch: previous.etag } : {})
+                });
+                nextVersions.set(order.id, { pathname, etag: saved.etag, snapshot: JSON.stringify(order) });
+            }
+            blobOrderVersions = nextVersions;
+            return;
+        } catch (error) {
+            console.error("Vercel Blob order write failed:", error.message);
+            throw new Error("Order storage could not be updated. Please retry.");
+        }
+    }
     const temporary = ORDERS_FILE + ".tmp";
     await fs.promises.writeFile(temporary, JSON.stringify(orders, null, 2), { mode: 0o600 });
     await fs.promises.rename(temporary, ORDERS_FILE);
@@ -537,11 +594,19 @@ function phonePeConfig() {
     const clientVersion = process.env.PHONEPE_CLIENT_VERSION || '';
     if (!clientId || !clientSecret || !clientVersion) throw new Error('PhonePe PG is not configured yet. Contact us on WhatsApp to order.');
     const sandbox = (process.env.PHONEPE_ENV || 'SANDBOX').toUpperCase() !== 'PRODUCTION';
-    return { clientId, clientSecret, clientVersion, baseUrl: sandbox ? 'https://api-preprod.phonepe.com/apis/pg-sandbox' : 'https://api.phonepe.com/apis/pg' };
+    return {
+        clientId,
+        clientSecret,
+        clientVersion,
+        baseUrl: sandbox ? 'https://api-preprod.phonepe.com/apis/pg-sandbox' : 'https://api.phonepe.com/apis/pg',
+        tokenUrl: sandbox
+            ? 'https://api-preprod.phonepe.com/apis/pg-sandbox/v1/oauth/token'
+            : 'https://api.phonepe.com/apis/identity-manager/v1/oauth/token'
+    };
 }
 async function phonePeToken(config) {
     const form = new URLSearchParams({ client_id: config.clientId, client_version: config.clientVersion, client_secret: config.clientSecret, grant_type: 'client_credentials' });
-    const response = await fetch(config.baseUrl + '/v1/oauth/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(15000) });
+    const response = await fetch(config.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(15000) });
     const result = await response.json().catch(() => ({}));
     if (!response.ok || !result.access_token) throw new Error('PhonePe authorization failed. Check private merchant credentials and environment.');
     return result.access_token;
@@ -625,7 +690,7 @@ async function handleCreatePaymentOrder(req, res) {
         const origin = (req.headers['x-forwarded-proto'] || 'https') + '://' + req.headers.host;
         const response = await fetch(config.baseUrl + '/checkout/v2/pay', {
             method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'O-Bearer ' + token },
-            body: JSON.stringify({ merchantOrderId, amount: order.total * 100, expireAfter: 1200, metaInfo: { udf1: 'HomeMade Cloud Food' }, paymentFlow: { type: 'PG_CHECKOUT', message: 'HomeMade Cloud Food order', merchantUrls: { redirectUrl: origin + '/cart.html?phonepe_order=' + encodeURIComponent(merchantOrderId) }, paymentModeConfig: { version: 'V2', enabledPaymentModes: [{ type: 'UPI', flows: ['INTENT', 'QR'] }, { type: 'CARD' }, { type: 'NET_BANKING' }] } } }),
+            body: JSON.stringify({ merchantOrderId, amount: order.total * 100, expireAfter: 1200, metaInfo: { udf1: 'HomeMade Cloud Food' }, paymentFlow: { type: 'PG_CHECKOUT', message: 'HomeMade Cloud Food order', merchantUrls: { redirectUrl: origin + '/cart.html?phonepe_order=' + encodeURIComponent(merchantOrderId) }, paymentModeConfig: { enabledPaymentModes: [{ type: 'UPI_INTENT' }, { type: 'UPI_QR' }, { type: 'CARD', cardTypes: ['DEBIT_CARD', 'CREDIT_CARD'] }, { type: 'NET_BANKING' }] } } }),
             signal: AbortSignal.timeout(15000)
         });
         const result = await response.json().catch(() => ({}));
@@ -738,7 +803,7 @@ function serveStatic(req, res) {
     });
 }
 
-const server = http.createServer((req, res) => {
+async function handleRequest(req, res) {
     if ((req.method === "GET" || req.method === "HEAD") && req.url === "/healthz") {
         return sendJson(res, 200, { ok: true });
     }
@@ -759,11 +824,16 @@ const server = http.createServer((req, res) => {
     if (req.method === "GET" || req.method === "HEAD") return serveStatic(req, res);
     res.writeHead(405, { "Allow": "GET, HEAD, POST" });
     res.end("Method not allowed");
-});
+}
 
-server.listen(PORT, "0.0.0.0", () => {
-    console.log("HomeMade Cloud Food listening on port " + PORT);
-});
+if (require.main === module) {
+    http.createServer(handleRequest).listen(PORT, "0.0.0.0", () => {
+        console.log("HomeMade Cloud Food listening on port " + PORT);
+    });
+}
+
+module.exports = handleRequest;
+
 
 
 
