@@ -33,7 +33,7 @@ const CHENNAI_DELIVERY_FEE = Number(process.env.CHENNAI_DELIVERY_FEE_INR || 60);
 const DOMESTIC_DELIVERY_FEE = Number(process.env.DOMESTIC_DELIVERY_FEE_INR || 120);
 
 const PRODUCTS = Object.freeze({
-   
+    "kongu-nadu-pirandai-thokku": { name: "Kongu Nadu Pirandai Thokku", price: 220, grams: 200 },
     "madurai-chinna-vengayam-thokku": { name: "Madurai Chinna Vengayam Thokku", price: 210, grams: 200 },
     "mylapore-vatha-kolambu": { name: "Mylapore Vatha Kolambu", price: 190, grams: 200 },
     "rameshwaram-poondu-thokku": { name: "Rameshwaram Poondu Thokku", price: 210, grams: 200 }
@@ -127,7 +127,6 @@ function validateOrder(body) {
     if (!["Standard courier", "Alternate courier"].includes(shippingMethod)) throw new Error("Choose a valid courier service.");
     if (!billingSame && (billingAddress.length < 8 || billingCity.length < 2 || billingState.length < 2 || !billingCountry || (billingCountry === "India" ? !/^[0-9]{6}$/.test(billingPincode) : !/^[A-Za-z0-9 -]{3,12}$/.test(billingPincode)))) throw new Error("Enter a complete billing address and valid postal code.");
     if (body.acceptTerms !== true) throw new Error("Please accept the terms and policies before payment.");
-    if (body.acceptWhatsAppApproval !== true) throw new Error("Please consent to receive the WhatsApp approval update.");
     if (!Array.isArray(body.items) || body.items.length < 1 || body.items.length > 30) {
         throw new Error("Your cart is empty or invalid.");
     }
@@ -202,8 +201,10 @@ async function notifyBusiness(order) {
     ).join("; ");
     const fullAddress = [order.address, order.city, order.state, order.country, order.pincode].filter(Boolean).join(", ");
     const orderId = order.displayOrderId || formatOrderReference(order.id);
-    const alertType = order.status === "PAID_PENDING_APPROVAL"
-        ? "PhonePe payment received and verified. Order " + orderId
+    const alertType = order.paymentMethod === "PhonePe" && order.paymentStatus === "COMPLETED"
+        ? "PhonePe payment verified; order placed " + orderId
+        : order.status === "PAID_PENDING_APPROVAL"
+            ? "PhonePe payment received and verified. Order " + orderId
         : order.paymentMethod === "UPI QR"
             ? "Customer reports UPI payment; verify bank credit before approval. Order " + orderId
             : "New order submitted; verify payment before approval. Order " + orderId;
@@ -406,7 +407,7 @@ async function handleManualOrder(req, res) {
         order.paymentReference = cleanText(body.paymentReference, 40);
         order.status = "PENDING_APPROVAL";
         order.businessNotified = false;
-        order.whatsAppApprovalConsentAt = new Date().toISOString();
+        order.whatsAppApprovalConsentAt = body.acceptWhatsAppApproval === true ? new Date().toISOString() : "";
         const orders = await readOrders();
         orders.unshift(order);
         await writeOrders(orders);
@@ -639,7 +640,7 @@ async function confirmPhonePeOrder(merchantOrderId, amount, phonePeOrderId, paym
     order.phonePeOrderId = cleanText(phonePeOrderId, 100);
     const transaction = Array.isArray(paymentDetails) ? paymentDetails.find(item => item && item.state === "COMPLETED") : null;
     if (transaction && transaction.transactionId) order.paymentTransactionId = cleanText(transaction.transactionId, 120);
-    if (order.status !== "APPROVED") order.status = "PAID_PENDING_APPROVAL";
+    if (order.status !== "APPROVED") order.status = "PAID_AWAITING_ORDER";
     order.paidAt = order.paidAt || new Date().toISOString();
     const index = orders.findIndex(item => item.id === order.id);
     orders[index] = order;
@@ -671,9 +672,10 @@ async function notifyBusinessOnce(orderId) {
 async function handleCreatePaymentOrder(req, res) {
     try {
         const config = phonePeConfig();
-        const order = validateOrder(await readJson(req));
+        const body = await readJson(req);
+        const order = validateOrder(body);
         order.approvalToken = crypto.randomBytes(32).toString("base64url");
-        order.whatsAppApprovalConsentAt = new Date().toISOString();
+        order.whatsAppApprovalConsentAt = body.acceptWhatsAppApproval === true ? new Date().toISOString() : "";
         const token = await phonePeToken(config);
         const merchantOrderId = 'HCF' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(4).toString('hex').toUpperCase();
         order.id = merchantOrderId;
@@ -690,7 +692,7 @@ async function handleCreatePaymentOrder(req, res) {
         const origin = (req.headers['x-forwarded-proto'] || 'https') + '://' + req.headers.host;
         const response = await fetch(config.baseUrl + '/checkout/v2/pay', {
             method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'O-Bearer ' + token },
-            body: JSON.stringify({ merchantOrderId, amount: order.total * 100, expireAfter: 1200, metaInfo: { udf1: 'HomeMade Cloud Food' }, paymentFlow: { type: 'PG_CHECKOUT', message: 'HomeMade Cloud Food order', merchantUrls: { redirectUrl: origin + '/cart.html?phonepe_order=' + encodeURIComponent(merchantOrderId) }, paymentModeConfig: { enabledPaymentModes: [{ type: 'UPI_INTENT' }, { type: 'UPI_QR' }, { type: 'CARD', cardTypes: ['DEBIT_CARD', 'CREDIT_CARD'] }, { type: 'NET_BANKING' }] } } }),
+            body: JSON.stringify({ merchantOrderId, amount: order.total * 100, expireAfter: 1200, metaInfo: { udf1: 'HomeMade Cloud Food' }, paymentFlow: { type: 'PG_CHECKOUT', message: 'HomeMade Cloud Food order', merchantUrls: { redirectUrl: origin + '/cart.html?phonepe_order=' + encodeURIComponent(merchantOrderId) }, paymentModeConfig: { enabledPaymentModes: [{ type: 'UPI_QR' }] } } }),
             signal: AbortSignal.timeout(15000)
         });
         const result = await response.json().catch(() => ({}));
@@ -712,11 +714,8 @@ async function handlePhonePeStatus(req, res) {
         const result = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error('Could not check PhonePe payment status yet. Please retry.');
         if (result.state === 'COMPLETED') {
-            let stored = await confirmPhonePeOrder(id, result.amount, result.orderId, result.paymentDetails);
-            try { await notifyBusinessOnce(id); }
-            catch (error) { console.error('PhonePe payment completed; shop WhatsApp notification failed:', error.message); }
-            stored = (await readOrders()).find(item => item.id === id);
-            return sendJson(res, 200, { ok: true, state: 'COMPLETED', orderId: stored.displayOrderId, businessNotified: Boolean(stored.businessNotified), approved: stored.status === 'APPROVED' });
+            const stored = await confirmPhonePeOrder(id, result.amount, result.orderId, result.paymentDetails);
+            return sendJson(res, 200, { ok: true, state: 'COMPLETED', orderId: stored.displayOrderId, approved: stored.status === 'APPROVED' });
         }
         if (result.state === 'FAILED' || result.state === 'CANCELLED') {
             const orders = await readOrders();
@@ -731,6 +730,45 @@ async function handlePhonePeStatus(req, res) {
     } catch (error) { sendJson(res, 503, { ok: false, error: error.message || 'Could not verify PhonePe payment.' }); }
 }
 
+async function handlePlacePaidOrder(req, res) {
+    try {
+        const body = await readJson(req);
+        const id = cleanText(body.merchantOrderId, 64);
+        if (!id) return sendJson(res, 400, { ok: false, error: "Missing PhonePe order reference." });
+        let orders = await readOrders();
+        let order = orders.find(item => item.id === id || item.merchantOrderId === id);
+        if (!order) return sendJson(res, 404, { ok: false, error: "This checkout does not match a saved order." });
+        if (order.status === "APPROVED" && order.paymentStatus === "COMPLETED") {
+            return sendJson(res, 200, { ok: true, alreadyPlaced: true, orderId: order.displayOrderId });
+        }
+
+        const config = phonePeConfig();
+        const token = await phonePeToken(config);
+        const response = await fetch(config.baseUrl + "/checkout/v2/order/" + encodeURIComponent(id) + "/status", {
+            headers: { Authorization: "O-Bearer " + token },
+            signal: AbortSignal.timeout(15000)
+        });
+        const payment = await response.json().catch(() => ({}));
+        if (!response.ok) return sendJson(res, 503, { ok: false, error: "Could not verify payment yet. Please try again." });
+        if (payment.state !== "COMPLETED") {
+            return sendJson(res, 409, { ok: false, state: payment.state || "PENDING", error: "Payment is not confirmed yet. Finish the PhonePe QR payment, wait a moment, then click Place Order again." });
+        }
+
+        await confirmPhonePeOrder(id, payment.amount, payment.orderId, payment.paymentDetails);
+        orders = await readOrders();
+        order = orders.find(item => item.id === id || item.merchantOrderId === id);
+        if (!order) return sendJson(res, 404, { ok: false, error: "The paid order could not be found." });
+        order.status = "APPROVED";
+        order.approvedAt = new Date().toISOString();
+        order.approvedVia = "Customer placed order after PhonePe payment";
+        await writeOrders(orders);
+        notifyBusinessOnce(id).catch(error => console.error("PhonePe order placed; shop WhatsApp notification failed:", error.message));
+        return sendJson(res, 200, { ok: true, orderId: order.displayOrderId });
+    } catch (error) {
+        sendJson(res, 503, { ok: false, error: error.message || "Could not place the paid order." });
+    }
+}
+
 async function handlePhonePeWebhook(req, res) {
     if (!isPhonePeWebhookAuthorized(req)) return sendJson(res, 401, { ok: false, error: "Invalid PhonePe webhook authorization." });
     let body;
@@ -742,9 +780,8 @@ async function handlePhonePeWebhook(req, res) {
     if (!merchantOrderId) return sendJson(res, 400, { ok: false, error: "PhonePe webhook has no merchant order ID." });
     try {
         if (event === "checkout.order.completed" && payload.state === "COMPLETED") {
-            const order = await confirmPhonePeOrder(merchantOrderId, payload.amount, payload.orderId, payload.paymentDetails);
+            await confirmPhonePeOrder(merchantOrderId, payload.amount, payload.orderId, payload.paymentDetails);
             sendJson(res, 200, { ok: true });
-            notifyBusinessOnce(order.id).catch(error => console.error("PhonePe webhook payment saved; WhatsApp notification failed:", error.message));
             return;
         }
         if (event === "checkout.order.failed" && payload.state === "FAILED") {
@@ -811,6 +848,7 @@ async function handleRequest(req, res) {
     if ((req.method === "GET" || req.method === "HEAD") && requestPath === "/api/store-config") return sendJson(res, 200, { chennaiDeliveryFeeInr: CHENNAI_DELIVERY_FEE, domesticDeliveryFeeInr: DOMESTIC_DELIVERY_FEE });
     if (requestPath === "/api/whatsapp/webhook" && (req.method === "GET" || req.method === "POST")) return handleWhatsAppWebhook(req, res);
     if (req.method === "POST" && requestPath === "/api/payments/orders") return handleCreatePaymentOrder(req, res);
+    if (req.method === "POST" && requestPath === "/api/payments/place-order") return handlePlacePaidOrder(req, res);
     if (req.method === "GET" && requestPath === "/api/payments/status") return handlePhonePeStatus(req, res);
     if (req.method === "POST" && requestPath === "/api/phonepe/webhook") return handlePhonePeWebhook(req, res);
     if (req.method === "POST" && requestPath === "/api/site-visit") return handleSiteVisit(req, res);
