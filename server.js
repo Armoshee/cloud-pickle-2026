@@ -326,19 +326,48 @@ async function readOrders() {
 async function writeOrders(orders) {
     if (process.env.VERCEL === "1") {
         try {
-            const { put } = await import("@vercel/blob");
+            const { get, put } = await import("@vercel/blob");
             const nextVersions = new Map(blobOrderVersions);
             for (const order of orders) {
-                const json = JSON.stringify(order, null, 2);
                 const previous = blobOrderVersions.get(order.id);
+                const originalOrder = previous ? JSON.parse(previous.snapshot) : null;
                 if (previous && previous.snapshot === JSON.stringify(order)) continue;
                 const pathname = previous?.pathname || `${VERCEL_BLOB_ORDERS_PREFIX}${encodeURIComponent(order.id)}.json`;
-                const saved = await put(pathname, json, {
-                    access: "private",
-                    contentType: "application/json",
-                    ...(previous ? { allowOverwrite: true, ifMatch: previous.etag } : {})
-                });
-                nextVersions.set(order.id, { pathname, etag: saved.etag, snapshot: JSON.stringify(order) });
+                let nextOrder = order;
+                let etag = previous?.etag;
+                let saved;
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                    try {
+                        saved = await put(pathname, JSON.stringify(nextOrder, null, 2), {
+                            access: "private",
+                            contentType: "application/json",
+                            ...(etag ? { allowOverwrite: true, ifMatch: etag } : {})
+                        });
+                        break;
+                    } catch (error) {
+                        const conflict = /precondition failed|etag mismatch/i.test(String(error.message || ""));
+                        if (!previous || !conflict || attempt === 3) throw error;
+                        const latest = await get(pathname, { access: "private", useCache: false });
+                        if (!latest || latest.statusCode !== 200) throw error;
+                        const chunks = [];
+                        for await (const chunk of latest.stream) chunks.push(Buffer.from(chunk));
+                        const remoteOrder = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+                        if (!remoteOrder || remoteOrder.id !== order.id) throw error;
+                        const merged = { ...remoteOrder };
+                        const keys = new Set([...Object.keys(originalOrder), ...Object.keys(order)]);
+                        for (const key of keys) {
+                            if (JSON.stringify(originalOrder[key]) === JSON.stringify(order[key])) continue;
+                            if (key === "status" && remoteOrder.status === "APPROVED" && order.status !== "APPROVED") continue;
+                            if (key === "paymentStatus" && remoteOrder.paymentStatus === "COMPLETED" && order.paymentStatus !== "COMPLETED") continue;
+                            if (Object.prototype.hasOwnProperty.call(order, key)) merged[key] = order[key];
+                            else delete merged[key];
+                        }
+                        nextOrder = merged;
+                        etag = latest.blob.etag;
+                    }
+                }
+                const snapshot = JSON.stringify(nextOrder);
+                nextVersions.set(order.id, { pathname, etag: saved.etag, snapshot });
             }
             blobOrderVersions = nextVersions;
             return;
@@ -351,7 +380,6 @@ async function writeOrders(orders) {
     await fs.promises.writeFile(temporary, JSON.stringify(orders, null, 2), { mode: 0o600 });
     await fs.promises.rename(temporary, ORDERS_FILE);
 }
-
 const siteVisitIds = new Map();
 const siteVisitIpTimes = new Map();
 const SITE_VISIT_PAGES = new Set(["/", "/index.html", "/products.html", "/product.html", "/cart.html", "/about.html", "/contact.html"]);
@@ -607,17 +635,33 @@ function phonePeConfig() {
 }
 async function phonePeToken(config) {
     const form = new URLSearchParams({ client_id: config.clientId, client_version: config.clientVersion, client_secret: config.clientSecret, grant_type: 'client_credentials' });
-    const response = await fetch(config.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(15000) });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok || !result.access_token) {
+    const maxAttempts = 3;
+    let lastFailure;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let response;
+        let result = {};
+        try {
+            response = await fetch(config.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(8000) });
+            result = await response.json().catch(() => ({}));
+        } catch (error) {
+            lastFailure = error;
+            if (attempt === maxAttempts) break;
+            await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+            continue;
+        }
+        if (response.ok && result.access_token) return result.access_token;
         const code = String(result.code || result.errorCode || result.error || 'UNKNOWN').replace(/[\\r\\n]/g, ' ').slice(0, 100);
         const message = String(result.message || result.error_description || '').replace(/[\\r\\n]/g, ' ').slice(0, 200);
-        console.error('PhonePe OAuth authorization failed', { status: response.status, code, message });
-        throw new Error(`PhonePe authorization failed (${response.status}, ${code}). Check private merchant credentials and environment.`);
+        lastFailure = new Error(`PhonePe authorization failed (${response.status}, ${code}). Check private merchant credentials and environment.`);
+        if (![502, 503, 504].includes(response.status) || attempt === maxAttempts) {
+            console.error('PhonePe OAuth authorization failed', { status: response.status, code, message });
+            throw lastFailure;
+        }
+        await new Promise(resolve => setTimeout(resolve, 400 * attempt));
     }
-    return result.access_token;
+    console.error('PhonePe OAuth authorization failed', { reason: lastFailure?.name || 'network error' });
+    throw new Error('PhonePe authorization is temporarily unavailable. Please retry in a moment.');
 }
-
 function isPhonePeWebhookAuthorized(req) {
     const username = process.env.PHONEPE_WEBHOOK_USERNAME || "";
     const password = process.env.PHONEPE_WEBHOOK_PASSWORD || "";
