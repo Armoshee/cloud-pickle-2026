@@ -805,6 +805,7 @@ function serveStatic(req, res) {
         res.writeHead(200, {
             "Content-Type": contentType,
             "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
             "Cache-Control": filePath.endsWith("index.html") ? "no-store" : "public, max-age=3600"
         });
         if (req.method === "HEAD") return res.end();
