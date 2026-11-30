@@ -804,21 +804,22 @@ function serveStatic(req, res) {
 }
 
 async function handleRequest(req, res) {
-    if ((req.method === "GET" || req.method === "HEAD") && req.url === "/healthz") {
+    const requestPath = new URL(req.url, "http://localhost").pathname;
+    if ((req.method === "GET" || req.method === "HEAD") && requestPath === "/healthz") {
         return sendJson(res, 200, { ok: true });
     }
-    if ((req.method === "GET" || req.method === "HEAD") && req.url === "/api/store-config") return sendJson(res, 200, { chennaiDeliveryFeeInr: CHENNAI_DELIVERY_FEE, domesticDeliveryFeeInr: DOMESTIC_DELIVERY_FEE });
-    if (req.url.startsWith("/api/whatsapp/webhook") && (req.method === "GET" || req.method === "POST")) return handleWhatsAppWebhook(req, res);
-    if (req.method === "POST" && req.url === "/api/payments/orders") return handleCreatePaymentOrder(req, res);
-    if (req.method === "GET" && req.url.startsWith("/api/payments/status?")) return handlePhonePeStatus(req, res);
-    if (req.method === "POST" && req.url === "/api/phonepe/webhook") return handlePhonePeWebhook(req, res);
-    if (req.method === "POST" && req.url === "/api/site-visit") return handleSiteVisit(req, res);
-    if (req.method === "POST" && req.url === "/api/manual-orders") return handleManualOrder(req, res);
-    if (req.method === "GET" && req.url === "/api/admin/orders") return handleAdminOrders(req, res);
-    const approvalApiMatch = req.url.match(/^\/api\/order-approval\/([A-Za-z0-9_-]+)$/);
+    if ((req.method === "GET" || req.method === "HEAD") && requestPath === "/api/store-config") return sendJson(res, 200, { chennaiDeliveryFeeInr: CHENNAI_DELIVERY_FEE, domesticDeliveryFeeInr: DOMESTIC_DELIVERY_FEE });
+    if (requestPath === "/api/whatsapp/webhook" && (req.method === "GET" || req.method === "POST")) return handleWhatsAppWebhook(req, res);
+    if (req.method === "POST" && requestPath === "/api/payments/orders") return handleCreatePaymentOrder(req, res);
+    if (req.method === "GET" && requestPath === "/api/payments/status") return handlePhonePeStatus(req, res);
+    if (req.method === "POST" && requestPath === "/api/phonepe/webhook") return handlePhonePeWebhook(req, res);
+    if (req.method === "POST" && requestPath === "/api/site-visit") return handleSiteVisit(req, res);
+    if (req.method === "POST" && requestPath === "/api/manual-orders") return handleManualOrder(req, res);
+    if (req.method === "GET" && requestPath === "/api/admin/orders") return handleAdminOrders(req, res);
+    const approvalApiMatch = requestPath.match(/^\/api\/order-approval\/([A-Za-z0-9_-]+)$/);
     if (approvalApiMatch && (req.method === "GET" || req.method === "POST")) return handleWhatsAppApproval(req, res, approvalApiMatch[1]);
-    if (req.method === "GET" && /^\/approve\/[A-Za-z0-9_-]{40,60}$/.test(req.url)) return serveApprovalPage(res);
-    const approveMatch = req.method === "POST" && req.url.match(/^\/api\/admin\/orders\/([^/]+)\/approve$/);
+    if (req.method === "GET" && /^\/approve\/[A-Za-z0-9_-]{40,60}$/.test(requestPath)) return serveApprovalPage(res);
+    const approveMatch = req.method === "POST" && requestPath.match(/^\/api\/admin\/orders\/([^/]+)\/approve$/);
     if (approveMatch) return handleAdminApprove(req, res, decodeURIComponent(approveMatch[1]));
     if (req.method === "POST" && req.url === "/api/orders") return sendJson(res, 410, { ok: false, error: "Use PhonePe checkout or submit a payment proof for manual shop approval." });
     if (req.method === "GET" || req.method === "HEAD") return serveStatic(req, res);
