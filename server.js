@@ -609,7 +609,12 @@ async function phonePeToken(config) {
     const form = new URLSearchParams({ client_id: config.clientId, client_version: config.clientVersion, client_secret: config.clientSecret, grant_type: 'client_credentials' });
     const response = await fetch(config.tokenUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(15000) });
     const result = await response.json().catch(() => ({}));
-    if (!response.ok || !result.access_token) throw new Error('PhonePe authorization failed. Check private merchant credentials and environment.');
+    if (!response.ok || !result.access_token) {
+        const code = String(result.code || result.errorCode || result.error || 'UNKNOWN').replace(/[\\r\\n]/g, ' ').slice(0, 100);
+        const message = String(result.message || result.error_description || '').replace(/[\\r\\n]/g, ' ').slice(0, 200);
+        console.error('PhonePe OAuth authorization failed', { status: response.status, code, message });
+        throw new Error(`PhonePe authorization failed (${response.status}, ${code}). Check private merchant credentials and environment.`);
+    }
     return result.access_token;
 }
 
