@@ -43,10 +43,9 @@
         <label>Order notes (optional)<textarea name="notes" maxlength="300"></textarea></label>
         <label class="terms-check"><input type="checkbox" name="acceptTerms" required> I agree to the <a href="#terms">terms and refund policy</a>.</label>
         <button class="place-order-button" type="submit">Pay with PhonePe QR</button>
-        <p class="checkout-note">Scan the PhonePe QR and complete payment. Then click Place Order; PhonePe will verify the payment before your order is submitted.</p>
+        <p class="checkout-note">Scan the PhonePe QR and complete payment. We verify it securely, then place your order automatically.</p>
     </form>
         <p class="checkout-status" id="checkout-status" role="status" aria-live="polite"></p>
-        <button class="place-order-button" type="button" id="confirm-paid-order" hidden>Place Order</button>
         <details id="terms" class="policy-details"><summary>Terms and refund policy</summary><p>Full payment is required before order processing. If there is a problem with a delivered item, contact the shop promptly and share an unboxing video so the order can be reviewed. Any cancellation or refund request is subject to the shop’s published policy.</p></details>
     </main>
 <!-- Footer -->
@@ -64,7 +63,6 @@
     const countLabel = document.getElementById("cart-count");
     const form = document.getElementById("checkout-form");
     const status = document.getElementById("checkout-status");
-    const confirmPaidOrderButton = document.getElementById("confirm-paid-order");
     const billingFields = document.getElementById("billing-fields");
     const shippingFeeLabel = document.getElementById("shipping-fee");
     const countrySelect = document.getElementById("delivery-country");
@@ -169,33 +167,47 @@
     function checkoutPayload(data, items) {
         return { customerName: data.get("customerName"), customerPhone: data.get("customerPhone"), pincode: data.get("pincode"), address: data.get("address"), city: data.get("city"), state: data.get("state") || data.get("stateIndia"), country: data.get("country"), notes: data.get("notes") || "", shippingMethod: data.get("shippingMethod"), billingSame: data.get("billingSame") === "yes", billingAddress: data.get("billingAddress") || "", billingCity: data.get("billingCity") || "", billingState: data.get("billingState") || "", billingCountry: data.get("billingCountry") || "", billingPincode: data.get("billingPincode") || "", acceptTerms: data.get("acceptTerms") === "on", items: items.map(([id, item]) => ({ id: item.productId || id.replace(/__(?:250|500|950|1000)g$/, ""), grams: item.packGrams || null, qty: item.qty })) };
     }
+    async function checkPayment(id) {
+        const response = await fetch("/api/payments/status?merchantOrderId=" + encodeURIComponent(id));
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || "Could not verify payment yet.");
+        return result;
+    }
+    async function verifyAndPlaceOrder(id) {
+        status.textContent = "Verifying your PhonePe payment…";
+        let lastError = null;
+        for (let attempt = 0; attempt < 16; attempt += 1) {
+            let result;
+            try {
+                result = await checkPayment(id);
+                lastError = null;
+            } catch (error) {
+                lastError = error;
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                continue;
+            }
+            if (result.state === "COMPLETED") {
+                cart = {}; save(); render();
+                pendingPhonePeOrder = "";
+                history.replaceState({}, "", location.pathname);
+                status.textContent = "Payment verified. Order " + result.orderId + " has been placed successfully.";
+                return;
+            }
+            if (result.state === "FAILED" || result.state === "CANCELLED") {
+                status.textContent = "Payment was not completed. Your cart is saved; you can try again.";
+                return;
+            }
+            await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        status.textContent = lastError
+            ? "Could not verify payment yet. Your cart is saved; refresh this page shortly to retry."
+            : "Payment is still processing. Your cart is saved; refresh this page shortly to check again.";
+    }
     const returnedOrder = new URLSearchParams(location.search).get("phonepe_order");
     if (returnedOrder) {
         pendingPhonePeOrder = returnedOrder;
-        confirmPaidOrderButton.hidden = false;
-        status.textContent = "Returned from PhonePe. If your QR payment is complete, click Place Order to verify and submit it.";
-        history.replaceState({}, "", location.pathname);
+        verifyAndPlaceOrder(returnedOrder).catch(error => { status.textContent = error.message || "Could not verify the PhonePe payment yet."; });
     }
-    confirmPaidOrderButton.addEventListener("click", async () => {
-        if (!pendingPhonePeOrder) return;
-        confirmPaidOrderButton.disabled = true;
-        confirmPaidOrderButton.textContent = "Verifying payment…";
-        status.textContent = "Checking your PhonePe payment before placing the order…";
-        try {
-            const response = await fetch("/api/payments/place-order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ merchantOrderId: pendingPhonePeOrder }) });
-            const result = await response.json().catch(() => ({}));
-            if (!response.ok) throw new Error(result.error || "PhonePe has not confirmed this payment yet.");
-            cart = {}; save(); render();
-            pendingPhonePeOrder = "";
-            confirmPaidOrderButton.hidden = true;
-            status.textContent = "Payment verified. Order " + result.orderId + " has been placed.";
-        } catch (error) {
-            status.textContent = error.message || "Could not verify the payment yet. Please try again.";
-        } finally {
-            confirmPaidOrderButton.disabled = false;
-            confirmPaidOrderButton.textContent = "Place Order";
-        }
-    });
     form.addEventListener("submit", async event => {
         event.preventDefault();
         const items = entries();
@@ -210,8 +222,7 @@
             if (!window.PhonePeCheckout) throw new Error("PhonePe checkout could not load. Please try again or contact us.");
             window.PhonePeCheckout.transact({ tokenUrl: result.redirectUrl, type: "IFRAME", callback: () => {
                 pendingPhonePeOrder = result.merchantOrderId;
-                confirmPaidOrderButton.hidden = false;
-                status.textContent = "If the PhonePe QR payment is complete, click Place Order. We will verify it securely first.";
+                verifyAndPlaceOrder(pendingPhonePeOrder).catch(error => { status.textContent = error.message || "Could not verify the PhonePe payment yet."; });
             } });
         } catch (error) {
             status.textContent = error.message || "Online payment could not start.";
