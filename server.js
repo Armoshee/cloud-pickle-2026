@@ -336,7 +336,7 @@ async function writeOrders(orders) {
                 let nextOrder = order;
                 let etag = previous?.etag;
                 let saved;
-                for (let attempt = 1; attempt <= 3; attempt++) {
+                for (let attempt = 1; attempt <= 6; attempt++) {
                     try {
                         saved = await put(pathname, JSON.stringify(nextOrder, null, 2), {
                             access: "private",
@@ -346,7 +346,9 @@ async function writeOrders(orders) {
                         break;
                     } catch (error) {
                         const conflict = /precondition failed|etag mismatch/i.test(String(error.message || ""));
-                        if (!previous || !conflict || attempt === 3) throw error;
+                        if (!previous || !conflict || attempt === 6) throw error;
+                        const retryDelay = Math.min(150 * (2 ** (attempt - 1)) + Math.floor(Math.random() * 100), 1200);
+                        await new Promise(resolve => setTimeout(resolve, retryDelay));
                         const latest = await get(pathname, { access: "private", useCache: false });
                         if (!latest || latest.statusCode !== 200) throw error;
                         const chunks = [];
@@ -683,6 +685,9 @@ async function confirmPhonePeOrder(merchantOrderId, amount, phonePeOrderId, paym
         order.paymentMismatchAt = new Date().toISOString();
         await writeOrders(orders);
         throw new Error("PhonePe paid amount does not match the saved order total.");
+    }
+    if (order.paymentMethod === "PhonePe" && order.paymentStatus === "COMPLETED" && order.status === "APPROVED") {
+        return order;
     }
     order.paymentMethod = "PhonePe";
     order.paymentStatus = "COMPLETED";
